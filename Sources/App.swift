@@ -16,7 +16,10 @@ enum AppearanceControl: String, CaseIterable, Identifiable {
     }
 }
 
-enum MainPanel: String, Hashable { case location, preferences }
+enum MainPanel: String, Hashable, CaseIterable, Identifiable {
+    case overview, location, timeZone, appearance, menuBar, general
+    var id: String { rawValue }
+}
 
 private enum GlobalPreference {
     static func string(_ key: String) -> String? {
@@ -43,14 +46,17 @@ private enum GlobalPreference {
 @MainActor
 final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     let locationModel = LocationModel()
-    @Published var activePanel = MainPanel.location
+    @Published var activePanel = MainPanel.overview
     @Published private(set) var settingsRevision = 0
     private var mainWindow: NSWindow?
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
     private var timer: DispatchSourceTimer?
-    private var shown: DayAppearance?
+    private var barSignature: String?
     @Published private var lastError: String?
+    /// The last appearance switch failure, kept apart from login and time zone errors
+    /// so the Appearance page can show why macOS did not change.
+    @Published private(set) var appearanceError: String?
     private var activity: NSObjectProtocol?
     private var observers: [NSObjectProtocol] = []
     private var zoneMenuCache: (minute: Int, groups: [ZoneGroup])?
@@ -67,10 +73,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate, NSMe
         )
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let button = statusItem.button {
-            button.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
-            button.imagePosition = .imageLeading
-        }
+        statusItem.button?.imagePosition = .imageLeading
         menu.autoenablesItems = false
         menu.delegate = self
         statusItem.menu = menu
@@ -87,7 +90,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate, NSMe
         timer.resume()
         observeSystemChanges()
         locationModel.startReading()
-        if CommandLine.arguments.contains("--show-window") { showMainWindow(panel: .location) }
+        if CommandLine.arguments.contains("--show-window") { showMainWindow(panel: .overview) }
 
         DispatchQueue.main.async { [weak self] in
             self?.enforceAppearance(force: true)
@@ -111,12 +114,11 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate, NSMe
         return true
     }
 
-    var actualZoneIdentifier: String { ZonePreference.actualTimeZone().identifier }
-    var systemZoneIdentifier: String { TimeZone.current.identifier }
-    var actualClockText: String { ChinaClock.zoneLine(at: Date(), timeZone: ZonePreference.actualTimeZone()) }
-    var systemClockText: String { ChinaClock.zoneLine(at: Date(), timeZone: TimeZone.current) }
-    var timeDifferenceText: String { ChinaClock.lagSummary(actual: ZonePreference.actualTimeZone(), disguise: TimeZone.current, at: Date()) }
     var appearanceControl: AppearanceControl { AppearanceControl.load() }
+    var menuBarStyle: MenuBarStyle { MenuBarStyle.load() }
+    var currentAppearance: DayAppearance {
+        effectiveAppearance(at: Date(), zone: ZonePreference.actualTimeZone())
+    }
     var appearanceDescription: String {
         if appearanceControl != .automatic { return "手动\(appearanceControl.label)" }
         let now = Date(), zone = ZonePreference.actualTimeZone()
@@ -124,6 +126,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate, NSMe
     }
     var loginEnabled: Bool { SMAppService.mainApp.status == .enabled }
     var settingsError: String? { lastError }
+    var systemAppearance: DayAppearance { systemIsDark() ? .dark : .light }
     var availableZones: [ZoneGroup] { cachedZoneGroups(at: Date()) }
 
     func showMainWindow(panel: MainPanel) {
@@ -131,9 +134,15 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate, NSMe
         NSApp.setActivationPolicy(.regular)
         if mainWindow == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 760),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
             window.title = "GeoShift"
-            window.contentView = NSHostingView(rootView: DongbaWindow(controller: self, location: locationModel))
+            let hosting = NSHostingController(rootView: DongbaWindow(controller: self, location: locationModel))
+            hosting.sizingOptions = []
+            hosting.sceneBridgingOptions = [.toolbars, .title]
+            window.contentViewController = hosting
+            window.setContentSize(NSSize(width: 1120, height: 760))
+            window.contentMinSize = NSSize(width: 920, height: 640)
+            window.toolbarStyle = .unified
             window.isReleasedWhenClosed = false
             window.delegate = self
             window.setFrameAutosaveName("DongbaMainWindow")
@@ -175,8 +184,15 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate, NSMe
 
     func selectAppearanceControl(_ control: AppearanceControl) {
         UserDefaults.standard.set(control.rawValue, forKey: "appearanceControlMode")
-        applied = nil; suppressed = nil; shown = nil
+        applied = nil; suppressed = nil; barSignature = nil
         sync()
+    }
+
+    func selectMenuBarStyle(_ style: MenuBarStyle) {
+        UserDefaults.standard.set(style.rawValue, forKey: MenuBarStyle.defaultsKey)
+        barSignature = nil
+        updateBar(now: Date())
+        settingsRevision += 1
     }
 
     func setLoginEnabled(_ enabled: Bool) {
@@ -257,16 +273,70 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate, NSMe
         let zone = ZonePreference.actualTimeZone()
         let appearance = effectiveAppearance(at: now, zone: zone)
         guard let button = statusItem?.button else { return }
-        let title = ChinaClock.zoneLine(at: now, timeZone: zone)
-        if button.title != title {
-            button.title = title
+        let style = MenuBarStyle.load()
+        let text = ChinaClock.menuBarText(style: style, at: now, actual: zone, system: TimeZone.current)
+        // The bar may show only the time, so the tooltip and VoiceOver label carry the full date.
+        let detail = "\(ZoneCatalog.title(for: zone.identifier, at: now)) \(ChinaClock.zoneLine(at: now, timeZone: zone)) · \(appearance.label)"
+        if button.toolTip != detail {
+            button.toolTip = detail
+            button.setAccessibilityLabel(detail)
         }
-        button.toolTip = "\(ZoneCatalog.title(for: zone.identifier, at: now)) \(title) · \(appearance.label)"
-        button.setAccessibilityLabel(button.toolTip)
-        if shown != appearance {
+        let signature = [style.rawValue, text.time, text.dayBadge ?? "", text.caption ?? "", appearance.label].joined(separator: "|")
+        guard signature != barSignature else { return }
+        barSignature = signature
+        switch style {
+        case .compact, .full:
             button.image = symbol(for: appearance)
-            shown = appearance
+            button.imagePosition = .imageLeading
+            button.attributedTitle = barTitle(text)
+        case .twoLine:
+            button.attributedTitle = NSAttributedString()
+            button.image = twoLineImage(text, appearance: appearance)
+            button.imagePosition = .imageOnly
+        case .iconOnly:
+            button.attributedTitle = NSAttributedString()
+            button.image = symbol(for: appearance)
+            button.imagePosition = .imageOnly
         }
+    }
+
+    private func barTitle(_ text: MenuBarText) -> NSAttributedString {
+        let title = NSMutableAttributedString(string: text.time, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular),
+        ])
+        if let badge = text.dayBadge {
+            title.append(NSAttributedString(string: "\u{2009}\(badge)", attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold),
+                .baselineOffset: 5,
+            ]))
+        }
+        return title
+    }
+
+    /// The status button draws one line of text, so the two-line style is a template image
+    /// that the menu bar tints like any other status icon.
+    private func twoLineImage(_ text: MenuBarText, appearance: DayAppearance) -> NSImage {
+        let icon = symbol(for: appearance)
+        let caption = (text.caption ?? "") as NSString
+        let time = text.time as NSString
+        let captionFont: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium)]
+        let timeFont: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)]
+        let captionSize = caption.size(withAttributes: captionFont)
+        let timeSize = time.size(withAttributes: timeFont)
+        let gap: CGFloat = 4
+        let textWidth = ceil(max(captionSize.width, timeSize.width))
+        let height: CGFloat = 22
+        let size = NSSize(width: ceil(icon.size.width) + gap + textWidth, height: height)
+        let image = NSImage(size: size, flipped: false) { _ in
+            icon.draw(in: NSRect(x: 0, y: (height - icon.size.height) / 2, width: icon.size.width, height: icon.size.height))
+            let left = ceil(icon.size.width) + gap
+            time.draw(at: NSPoint(x: left + (textWidth - timeSize.width) / 2, y: -1), withAttributes: timeFont)
+            caption.draw(at: NSPoint(x: left + (textWidth - captionSize.width) / 2, y: height - captionSize.height + 1), withAttributes: captionFont)
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "\(text.caption ?? "") \(text.time)"
+        return image
     }
 
     private func symbol(for appearance: DayAppearance) -> NSImage {
@@ -292,15 +362,19 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate, NSMe
         let desired = effectiveAppearance(at: now, zone: zone)
         disableSystemAutoAppearance()
         let matches = systemIsDark() == (desired == .dark)
+        // macOS already shows the target, so an earlier failed switch no longer matters.
+        if matches { appearanceError = nil }
         if !force && desired == applied && matches { return }
         if !force && desired == suppressed { return }
         if let error = setSystemAppearance(desired) {
             lastError = error
+            appearanceError = error
             suppressed = desired
         } else {
             applied = desired
             suppressed = nil
             lastError = nil
+            appearanceError = nil
         }
         updateBar(now: now)
     }
@@ -363,8 +437,10 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate, NSMe
         let coordinate = ZoneLocation.resolved(for: actual, at: now)
         let appearance = effectiveAppearance(at: now, zone: actual)
 
-        addDisabled(menu, title: "实际  \(ChinaClock.zoneLine(at: now, timeZone: actual))")
-        addDisabled(menu, title: "伪装  \(ChinaClock.zoneLine(at: now, timeZone: disguise))")
+        let actualPlace = ZoneCatalog.choice(identifier: actual.identifier, at: now).place
+        let disguisePlace = ZoneCatalog.choice(identifier: disguise.identifier, at: now).place
+        addDisabled(menu, title: "实际 · \(actualPlace)  \(ChinaClock.zoneLine(at: now, timeZone: actual))")
+        addDisabled(menu, title: "伪装 · \(disguisePlace)  \(ChinaClock.zoneLine(at: now, timeZone: disguise))")
         addDisabled(menu, title: ChinaClock.lagSummary(actual: actual, disguise: disguise, at: now))
         let next = appearanceControl == .automatic ? SolarDay.nextChangeDescription(after: now, timeZone: actual, coordinate: coordinate) : "手动控制"
         addDisabled(menu, title: "\(appearance.label) · \(next)")
@@ -556,7 +632,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate, NSMe
         ZonePreference.saveActual(identifier)
         applied = nil
         suppressed = nil
-        shown = nil
+        barSignature = nil
         sync()
     }
 

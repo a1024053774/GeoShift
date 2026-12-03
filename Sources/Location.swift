@@ -285,172 +285,278 @@ struct LocationPane: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 18) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("选择位置").font(.title2.weight(.semibold))
-                    Text("地图上的红色标记是所选位置。")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                HStack {
-                    TextField("搜索地点或地址", text: $model.searchText)
-                        .textFieldStyle(.roundedBorder).onSubmit { model.search() }
-                        .accessibilityIdentifier("place-search")
-                        .disabled(model.busy)
-                    Button { model.search() } label: {
-                        if model.searching { ProgressView().controlSize(.small) }
-                        else { Image(systemName: "magnifyingglass") }
-                    }.help("搜索地点").disabled(model.busy || model.searching || model.searchText.isEmpty)
-                }
-                Link("地名搜索 © OpenStreetMap", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
-                    .font(.caption).help("搜索词发送到全球地名搜索服务；系统定位不会随搜索发送。")
-                if !model.results.isEmpty {
-                    ScrollView {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(Array(model.results.enumerated()), id: \.offset) { _, item in
-                            Button {
-                                model.select(item.coordinate, center: true)
-                                model.results = []
-                            } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.name).fontWeight(.medium)
-                                    Text(item.address).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                                }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5)
-                            }.buttonStyle(.plain).disabled(model.busy)
-                        }
-                    }
-                    }.frame(maxHeight: 180)
-                }
-                Divider()
-                VStack(alignment: .leading, spacing: 9) {
-                    Text("所选坐标").font(.headline)
-                    coordinateField("纬度", text: $model.latitude, identifier: "latitude-field")
-                    coordinateField("经度", text: $model.longitude, identifier: "longitude-field")
-                    if let error = model.coordinateError {
-                        Text(error).font(.caption).foregroundStyle(.red)
-                    }
-                    Button("在地图中显示所选位置") { model.centerSelection() }
-                        .buttonStyle(.link).disabled(model.selectedCoordinate == nil)
-                }
-                Button(model.hasApplied ? "更新系统定位" : "设置系统定位") { model.applySelection() }
-                    .buttonStyle(.borderedProminent).controlSize(.large)
-                    .frame(maxWidth: .infinity).disabled(model.busy || model.selectedCoordinate == nil)
-                    .accessibilityIdentifier("apply-location")
-                Button("恢复真实定位") { model.restoreOriginal() }
-                    .buttonStyle(.bordered).controlSize(.large)
-                    .frame(maxWidth: .infinity).disabled(model.busy)
-                    .accessibilityIdentifier("restore-location")
-                HStack(alignment: .top, spacing: 8) {
-                    if model.busy { ProgressView().controlSize(.small) }
-                    else { Image(systemName: model.hasError ? "exclamationmark.circle" : model.verified ? "checkmark.circle.fill" : "location.circle")
-                        .foregroundStyle(model.hasError ? Color.orange : model.verified ? Color.green : Color.secondary) }
-                    Text(model.message).font(.callout).fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("operation-status")
-                }
-                Spacer(minLength: 0)
-                Divider()
-                VStack(alignment: .leading, spacing: 7) {
-                    Text("当前系统定位").font(.headline)
-                    if let location = model.currentLocation {
-                        Text(String(format: "%.6f, %.6f", locale: Locale(identifier: "en_US_POSIX"), location.coordinate.latitude, location.coordinate.longitude))
-                            .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                            .accessibilityIdentifier("system-coordinate")
-                        Text("精度约 \(Int(location.horizontalAccuracy)) 米").font(.caption).foregroundStyle(.secondary)
-                    } else { Text("等待定位读数…").foregroundStyle(.secondary) }
-                    Button("在地图中显示系统定位") { model.centerSystemLocation() }
-                        .buttonStyle(.link).disabled(model.currentLocation == nil)
-                }
-                Text("修改定位需要管理员认证。关闭窗口后设置会保留；结束时请点击恢复。")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(24).frame(width: 325).frame(maxHeight: .infinity)
-            .background(Color(nsColor: .windowBackgroundColor))
+            sidebar
+                .frame(width: 330)
+                .frame(maxHeight: .infinity)
             Divider()
-            ZStack(alignment: .topLeading) {
-                MapReader { proxy in
-                    Map(position: $model.camera) {
-                        UserAnnotation()
-                        if let point = model.selectedCoordinate {
-                            Annotation("已选位置", coordinate: point, anchor: .bottom) {
-                                VStack(spacing: 1) {
-                                    Image(systemName: "mappin.circle.fill")
-                                        .font(.system(size: 30, weight: .bold))
-                                        .symbolRenderingMode(.palette)
-                                        .foregroundStyle(.white, .red)
-                                        .shadow(radius: 2)
-                                    Text("已选位置")
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 5).padding(.vertical, 2)
-                                        .background(.thinMaterial, in: Capsule())
-                                }
-                            }
-                        }
-                    }
-                    .mapStyle(.standard)
-                    .mapControls { MapCompass(); MapScaleView() }
-                    .simultaneousGesture(SpatialTapGesture().onEnded { event in
-                        if let point = proxy.convert(event.location, from: .local), !model.busy {
-                            model.select(point, center: false)
-                        }
-                    })
-                    // MapKit owns panning and zooming. A zero-distance drag observes
-                    // the same pointer stream without replacing those map gestures;
-                    // a press becomes a location pick only after it stays still.
-                    .simultaneousGesture(DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            if mapPressStartedAt == nil {
-                                mapPressStartedAt = value.time
-                                mapPressStartLocation = value.startLocation
-                                mapPressMoved = false
-                            }
-                            if hypot(value.translation.width, value.translation.height) > 24 {
-                                mapPressMoved = true
-                            }
-                        }
-                        .onEnded { value in
-                            defer {
-                                mapPressStartedAt = nil
-                                mapPressStartLocation = nil
-                                mapPressMoved = false
-                            }
-                            guard let startedAt = mapPressStartedAt,
-                                  let startLocation = mapPressStartLocation,
-                                  !mapPressMoved,
-                                  value.time.timeIntervalSince(startedAt) >= 0.35,
-                                  !model.busy,
-                                  let point = proxy.convert(startLocation, from: .local) else { return }
-                            model.select(point, center: false)
-                        })
-                    .disabled(model.busy)
-                    .accessibilityIdentifier("location-map")
-                }
-                if let point = model.selectedCoordinate {
-                    Label {
-                        Text(String(format: "已选 %.6f, %.6f", locale: Locale(identifier: "en_US_POSIX"), point.latitude, point.longitude))
-                            .font(.callout.weight(.semibold)).monospacedDigit()
-                    } icon: {
-                        Image(systemName: "mappin.and.ellipse").foregroundStyle(.red)
-                    }
-                    .padding(.horizontal, 10).padding(.vertical, 7)
-                    .background(.regularMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(.red.opacity(0.35), lineWidth: 1))
-                    .padding(14)
-                    .allowsHitTesting(false)
-                    .accessibilityIdentifier("selected-location-badge")
-                }
-            }
+            map
         }
-        .frame(minWidth: 960, minHeight: 650)
+        .frame(minWidth: 700, minHeight: 600)
         .onChange(of: model.latitude) { model.selectionDidChange() }
         .onChange(of: model.longitude) { model.selectionDidChange() }
     }
 
-    private func coordinateField(_ title: String, text: Binding<String>, identifier: String) -> some View {
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    searchSection
+                    coordinateSection
+                    systemSection
+                }
+                .padding(20)
+            }
+            Divider()
+            actionSection.padding(16)
+        }
+    }
+
+    private var searchSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionTitle("搜索地点")
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("城市、地址或地标，回车搜索", text: $model.searchText)
+                    .textFieldStyle(.plain)
+                    .onSubmit { model.search() }
+                    .accessibilityIdentifier("place-search")
+                    .disabled(model.busy)
+                if model.searching {
+                    ProgressView().controlSize(.small)
+                } else if !model.searchText.isEmpty {
+                    Button { model.search() } label: { Image(systemName: "arrow.right.circle.fill") }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.tint)
+                        .help("搜索地点")
+                        .accessibilityLabel("搜索地点")
+                        .disabled(model.busy)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(nsColor: .textBackgroundColor)))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color(nsColor: .separatorColor)))
+            if !model.results.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(Array(model.results.enumerated()), id: \.offset) { index, item in
+                        if index > 0 { Divider().padding(.leading, 34) }
+                        Button {
+                            model.select(item.coordinate, center: true)
+                            model.results = []
+                        } label: {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "mappin.circle").foregroundStyle(.red).padding(.top, 1)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name).fontWeight(.medium).lineLimit(1)
+                                    Text(item.address).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.busy)
+                    }
+                }
+                .cardBackground(cornerRadius: 10)
+            }
+            Link("地名搜索 © OpenStreetMap", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
+                .font(.caption)
+                .help("搜索词发送到全球地名搜索服务；系统定位不会随搜索发送。")
+        }
+    }
+
+    private var coordinateSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionTitle("所选坐标")
+                Spacer()
+                Button("在地图中显示") { model.centerSelection() }
+                    .buttonStyle(.link)
+                    .font(.callout)
+                    .disabled(model.selectedCoordinate == nil)
+            }
+            VStack(spacing: 0) {
+                coordinateField("纬度", prompt: "−90 ~ 90", text: $model.latitude, identifier: "latitude-field")
+                Divider().padding(.leading, 12)
+                coordinateField("经度", prompt: "−180 ~ 180", text: $model.longitude, identifier: "longitude-field")
+            }
+            .cardBackground(cornerRadius: 10)
+            if let error = model.coordinateError {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+        }
+    }
+
+    private var systemSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionTitle("当前系统定位")
+                Spacer()
+                Button("在地图中显示") { model.centerSystemLocation() }
+                    .buttonStyle(.link)
+                    .font(.callout)
+                    .disabled(model.currentLocation == nil)
+            }
+            HStack(spacing: 10) {
+                Image(systemName: "location.fill").foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 2) {
+                    if let location = model.currentLocation {
+                        Text(String(format: "%.6f, %.6f", locale: Locale(identifier: "en_US_POSIX"), location.coordinate.latitude, location.coordinate.longitude))
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("system-coordinate")
+                        Text("精度约 \(Int(location.horizontalAccuracy)) 米").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("等待定位读数…").foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(12)
+            .cardBackground(cornerRadius: 10)
+        }
+    }
+
+    private var actionSection: some View {
+        VStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                if model.busy {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: model.hasError ? "exclamationmark.triangle.fill" : model.verified ? "checkmark.circle.fill" : "info.circle")
+                        .foregroundStyle(statusTint)
+                }
+                Text(model.message)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("operation-status")
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .background(statusTint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            Button { model.applySelection() } label: {
+                Text(model.hasApplied ? "更新系统定位" : "设置系统定位").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(model.busy || model.selectedCoordinate == nil)
+            .accessibilityIdentifier("apply-location")
+            Button { model.restoreOriginal() } label: {
+                Text("恢复真实定位").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .disabled(model.busy)
+            .accessibilityIdentifier("restore-location")
+            Text("修改定位需要管理员认证。关闭窗口后设置会保留；用完请点「恢复真实定位」。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var statusTint: Color {
+        if model.hasError { return .orange }
+        if model.verified { return .green }
+        if model.busy { return .accentColor }
+        return .gray
+    }
+
+    private var map: some View {
+        ZStack(alignment: .topLeading) {
+            MapReader { proxy in
+                Map(position: $model.camera) {
+                    UserAnnotation()
+                    if let point = model.selectedCoordinate {
+                        Annotation("已选位置", coordinate: point, anchor: .bottom) {
+                            VStack(spacing: 1) {
+                                Image(systemName: "mappin.circle.fill")
+                                    .font(.system(size: 30, weight: .bold))
+                                    .symbolRenderingMode(.palette)
+                                    .foregroundStyle(.white, .red)
+                                    .shadow(radius: 2)
+                                Text("已选位置")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 5).padding(.vertical, 2)
+                                    .background(.thinMaterial, in: Capsule())
+                            }
+                        }
+                    }
+                }
+                .mapStyle(.standard)
+                .mapControls { MapCompass(); MapScaleView() }
+                .simultaneousGesture(SpatialTapGesture().onEnded { event in
+                    if let point = proxy.convert(event.location, from: .local), !model.busy {
+                        model.select(point, center: false)
+                    }
+                })
+                // MapKit owns panning and zooming. A zero-distance drag observes
+                // the same pointer stream without replacing those map gestures;
+                // a press becomes a location pick only after it stays still.
+                .simultaneousGesture(DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        if mapPressStartedAt == nil {
+                            mapPressStartedAt = value.time
+                            mapPressStartLocation = value.startLocation
+                            mapPressMoved = false
+                        }
+                        if hypot(value.translation.width, value.translation.height) > 24 {
+                            mapPressMoved = true
+                        }
+                    }
+                    .onEnded { value in
+                        defer {
+                            mapPressStartedAt = nil
+                            mapPressStartLocation = nil
+                            mapPressMoved = false
+                        }
+                        guard let startedAt = mapPressStartedAt,
+                              let startLocation = mapPressStartLocation,
+                              !mapPressMoved,
+                              value.time.timeIntervalSince(startedAt) >= 0.35,
+                              !model.busy,
+                              let point = proxy.convert(startLocation, from: .local) else { return }
+                        model.select(point, center: false)
+                    })
+                .disabled(model.busy)
+                .accessibilityIdentifier("location-map")
+            }
+            if let point = model.selectedCoordinate {
+                Label {
+                    Text(String(format: "已选 %.6f, %.6f", locale: Locale(identifier: "en_US_POSIX"), point.latitude, point.longitude))
+                        .font(.callout.weight(.semibold)).monospacedDigit()
+                } icon: {
+                    Image(systemName: "mappin.and.ellipse").foregroundStyle(.red)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .background(.regularMaterial, in: Capsule())
+                .overlay(Capsule().stroke(.red.opacity(0.35), lineWidth: 1))
+                .padding(14)
+                .allowsHitTesting(false)
+                .accessibilityIdentifier("selected-location-badge")
+            }
+        }
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+    }
+
+    private func coordinateField(_ title: String, prompt: String, text: Binding<String>, identifier: String) -> some View {
         HStack {
-            Text(title).frame(width: 38, alignment: .leading)
-            TextField(title, text: text).textFieldStyle(.roundedBorder)
-                .font(.system(.body, design: .monospaced)).accessibilityIdentifier(identifier)
+            Text(title).foregroundStyle(.secondary).frame(width: 36, alignment: .leading)
+            TextField(prompt, text: text)
+                .textFieldStyle(.plain)
+                .font(.system(.body, design: .monospaced))
+                .accessibilityIdentifier(identifier)
                 .disabled(model.busy)
                 .onSubmit { model.centerSelection() }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
     }
 }

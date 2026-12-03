@@ -62,6 +62,44 @@ struct DaySchedule: Equatable {
     }
 }
 
+enum MenuBarStyle: String, CaseIterable, Identifiable {
+    case compact, twoLine, iconOnly, full
+
+    static let defaultsKey = "menuBarStyle"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .compact: "紧凑"
+        case .twoLine: "双行"
+        case .iconOnly: "仅图标"
+        case .full: "完整"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .compact: "只显示时间，跨天时加 +1"
+        case .twoLine: "日期叠在时间上方"
+        case .iconOnly: "只显示浅色或深色图标"
+        case .full: "日期、星期和时间"
+        }
+    }
+
+    static func load(_ defaults: UserDefaults = .standard) -> Self {
+        defaults.string(forKey: defaultsKey).flatMap(Self.init(rawValue:)) ?? .compact
+    }
+}
+
+/// What the status item shows for one style. `caption` is the upper line of the
+/// two-line style; `dayBadge` marks a date that differs from the system clock's.
+struct MenuBarText: Equatable {
+    var time: String
+    var dayBadge: String?
+    var caption: String?
+}
+
 enum ChinaClock {
     static let china = TimeZone(identifier: "Asia/Shanghai")!
     static let sanFrancisco = TimeZone(identifier: "America/Los_Angeles")!
@@ -112,15 +150,63 @@ enum ChinaClock {
     }
 
     static func zoneLine(at date: Date, timeZone: TimeZone) -> String {
-        let parts = calendar(timeZone).dateComponents([.month, .day, .weekday, .hour, .minute], from: date)
-        return String(
-            format: "%d月%d日 %@ %02d:%02d",
-            parts.month ?? 0,
-            parts.day ?? 0,
-            weekdayName(parts.weekday),
-            parts.hour ?? 0,
-            parts.minute ?? 0
-        )
+        "\(dateText(at: date, timeZone: timeZone)) \(timeText(at: date, timeZone: timeZone))"
+    }
+
+    /// "10:54"
+    static func timeText(at date: Date, timeZone: TimeZone) -> String {
+        let parts = calendar(timeZone).dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+    }
+
+    /// "12月3日 周四"
+    static func dateText(at date: Date, timeZone: TimeZone) -> String {
+        let parts = calendar(timeZone).dateComponents([.month, .day, .weekday], from: date)
+        return String(format: "%d月%d日 %@", parts.month ?? 0, parts.day ?? 0, weekdayName(parts.weekday))
+    }
+
+    /// "12/3 周四", narrow enough for the upper line of the two-line menu bar style.
+    static func shortDateText(at date: Date, timeZone: TimeZone) -> String {
+        let parts = calendar(timeZone).dateComponents([.month, .day, .weekday], from: date)
+        return String(format: "%d/%d %@", parts.month ?? 0, parts.day ?? 0, weekdayName(parts.weekday))
+    }
+
+    /// Calendar days from the reference zone's date to the shown zone's date at one instant:
+    /// +1 when the shown zone is already on the next day. Zones 26 hours apart can reach ±2.
+    static func dayShift(at date: Date, shown: TimeZone, reference: TimeZone) -> Int {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        func dayNumber(_ zone: TimeZone) -> Int? {
+            let parts = calendar(zone).dateComponents([.year, .month, .day], from: date)
+            guard let midnight = utc.date(from: DateComponents(year: parts.year, month: parts.month, day: parts.day)) else {
+                return nil
+            }
+            return Int((midnight.timeIntervalSince1970 / 86_400).rounded(.down))
+        }
+        guard let shownDay = dayNumber(shown), let referenceDay = dayNumber(reference) else { return 0 }
+        return shownDay - referenceDay
+    }
+
+    static func dayBadge(_ shift: Int) -> String? {
+        if shift == 0 { return nil }
+        return shift > 0 ? "+\(shift)" : "\u{2212}\(-shift)"
+    }
+
+    static func menuBarText(style: MenuBarStyle, at date: Date, actual: TimeZone, system: TimeZone) -> MenuBarText {
+        switch style {
+        case .compact:
+            MenuBarText(
+                time: timeText(at: date, timeZone: actual),
+                dayBadge: dayBadge(dayShift(at: date, shown: actual, reference: system)),
+                caption: nil
+            )
+        case .twoLine:
+            MenuBarText(time: timeText(at: date, timeZone: actual), dayBadge: nil, caption: shortDateText(at: date, timeZone: actual))
+        case .iconOnly:
+            MenuBarText(time: "", dayBadge: nil, caption: nil)
+        case .full:
+            MenuBarText(time: zoneLine(at: date, timeZone: actual), dayBadge: nil, caption: nil)
+        }
     }
 
     static func offsetSummary(at date: Date) -> String {
@@ -136,19 +222,21 @@ enum ChinaClock {
     }
 
     static func lagSummary(actual: TimeZone, disguise: TimeZone, at date: Date) -> String {
-        let seconds = actual.secondsFromGMT(for: date) - disguise.secondsFromGMT(for: date)
-        if seconds == 0 {
+        guard let lag = lagText(actual: actual, disguise: disguise, at: date) else {
             return "伪装时区和实际时区现在没有时差"
         }
-        let ahead = seconds > 0
+        return "伪装时区比实际时区\(lag)"
+    }
+
+    /// "慢 13 小时" when the disguise clock is behind the actual one; nil when they agree.
+    static func lagText(actual: TimeZone, disguise: TimeZone, at date: Date) -> String? {
+        let seconds = actual.secondsFromGMT(for: date) - disguise.secondsFromGMT(for: date)
+        if seconds == 0 { return nil }
         let magnitude = abs(seconds)
         let hours = magnitude / 3600
         let minutes = (magnitude % 3600) / 60
-        let relation = ahead ? "慢" : "快"
-        if minutes == 0 {
-            return "伪装时区比实际时区\(relation) \(hours) 小时"
-        }
-        return "伪装时区比实际时区\(relation) \(hours) 小时 \(minutes) 分"
+        let relation = seconds > 0 ? "慢" : "快"
+        return minutes == 0 ? "\(relation) \(hours) 小时" : "\(relation) \(hours) 小时 \(minutes) 分"
     }
 
     static func nextMinute(after date: Date, timeZone: TimeZone) -> Date {

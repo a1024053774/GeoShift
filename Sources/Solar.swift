@@ -70,14 +70,76 @@ enum ZoneLocation {
     }
 }
 
+/// One local day split into light and dark spans, as fractions of the day (0...1).
+struct DayTimeline: Equatable {
+    struct Segment: Equatable {
+        var start: Double
+        var end: Double
+        var appearance: DayAppearance
+    }
+
+    struct Mark: Equatable {
+        var date: Date
+        var fraction: Double
+        var appearance: DayAppearance
+    }
+
+    /// A clock hour on the bar. On a 23- or 25-hour day the hours are not evenly spaced.
+    struct Tick: Equatable {
+        var hour: Int
+        var fraction: Double
+    }
+
+    var day: DateInterval
+    var segments: [Segment]
+    var marks: [Mark]
+    var ticks: [Tick]
+
+    func fraction(of date: Date) -> Double {
+        guard day.duration > 0 else { return 0 }
+        return min(max(date.timeIntervalSince(day.start) / day.duration, 0), 1)
+    }
+}
+
 enum SolarDay {
-    static func appearance(at date: Date, timeZone: TimeZone, coordinate: ZoneCoordinate) -> DayAppearance {
-        switch phase(at: date, timeZone: timeZone, coordinate: coordinate) {
-        case .day, .polarDay:
-            return .light
-        case .night, .polarNight:
-            return .dark
+    /// Built from `nextTransition`, so the bar shows the same switch times the app acts on.
+    static func timeline(on date: Date, timeZone: TimeZone, coordinate: ZoneCoordinate) -> DayTimeline {
+        let calendar = ChinaClock.calendar(timeZone)
+        guard let day = calendar.dateInterval(of: .day, for: date), day.duration > 0 else {
+            return DayTimeline(day: DateInterval(start: date, duration: 0), segments: [], marks: [], ticks: [])
         }
+        var marks: [DayTimeline.Mark] = []
+        var cursor = day.start
+        while marks.count < 4,
+              let next = nextTransition(after: cursor, timeZone: timeZone, coordinate: coordinate),
+              next.date < day.end {
+            let fraction = next.date.timeIntervalSince(day.start) / day.duration
+            marks.append(DayTimeline.Mark(date: next.date, fraction: fraction, appearance: next.appearance))
+            cursor = next.date
+        }
+        var segments: [DayTimeline.Segment] = []
+        var start = 0.0
+        var current = appearance(at: day.start, timeZone: timeZone, coordinate: coordinate)
+        for mark in marks {
+            if mark.fraction > start {
+                segments.append(DayTimeline.Segment(start: start, end: mark.fraction, appearance: current))
+            }
+            start = mark.fraction
+            current = mark.appearance
+        }
+        segments.append(DayTimeline.Segment(start: start, end: 1, appearance: current))
+        var timeline = DayTimeline(day: day, segments: segments, marks: marks, ticks: [])
+        timeline.ticks = [0, 6, 12, 18].compactMap { hour in
+            // A skipped hour (America/Havana starts DST at midnight) resolves to the next real one; label that.
+            calendar.date(bySettingHour: hour, minute: 0, second: 0, of: day.start)
+                .map { DayTimeline.Tick(hour: calendar.component(.hour, from: $0), fraction: timeline.fraction(of: $0)) }
+        } + [DayTimeline.Tick(hour: 24, fraction: 1)]
+        return timeline
+    }
+
+    static func appearance(at date: Date, timeZone: TimeZone, coordinate: ZoneCoordinate) -> DayAppearance {
+        // The first change sits at the start of a solar day two UTC dates back, so one always precedes `date`.
+        changes(around: date, coordinate: coordinate).last { $0.date <= date }?.appearance ?? .dark
     }
 
     static func nextChangeDescription(after date: Date, timeZone: TimeZone, coordinate: ZoneCoordinate) -> String {
@@ -104,55 +166,60 @@ enum SolarDay {
         timeZone: TimeZone,
         coordinate: ZoneCoordinate
     ) -> (date: Date, appearance: DayAppearance)? {
-        let calendar = ChinaClock.calendar(timeZone)
-        guard let start = calendar.dateInterval(of: .day, start: date) else { return nil }
-        for offset in 0...1 {
-            guard let day = calendar.date(byAdding: .day, value: offset, to: start) else { continue }
-            let times = sunTimes(on: day, timeZone: timeZone, coordinate: coordinate)
-            let marks: [(Date, DayAppearance)] = [
-                times.sunrise.map { ($0, .light) },
-                times.sunset.map { ($0, .dark) },
-            ].compactMap { $0 }
-            if let next = marks.filter({ $0.0 > date }).min(by: { $0.0 < $1.0 }) {
-                return next
+        changes(around: date, coordinate: coordinate)
+            .first { $0.date > date }
+            .map { ($0.date, $0.appearance) }
+    }
+
+    private struct Change {
+        var date: Date
+        var appearance: DayAppearance
+    }
+
+    /// The moments the appearance changes, in time order, over the solar days of the UTC dates
+    /// from two before `date` to two after. A solar day runs from 12 hours before its solar noon
+    /// to the next solar day's start: light throughout in polar day, dark throughout in polar
+    /// night, otherwise light from sunrise to sunset. Neighbouring entries always differ.
+    ///
+    /// Working by solar day, not by local date, keeps a local day that starts 14 hours before
+    /// UTC midnight (Pacific/Kiritimati) and a sunset after local midnight (America/Nome in June)
+    /// on the right day, and makes the start and end of polar day and night a reported change.
+    private static func changes(around date: Date, coordinate: ZoneCoordinate) -> [Change] {
+        let days = (-2...2).compactMap { sunTimes(on: date.addingTimeInterval(Double($0) * 86_400), coordinate: coordinate) }
+        var changes: [Change] = []
+        func begin(_ moment: Date, _ appearance: DayAppearance) {
+            // A sunset that falls after the next solar day's start (a day just short of polar day) yields to it.
+            if let last = changes.last, last.date >= moment { changes.removeLast() }
+            if changes.last?.appearance != appearance { changes.append(Change(date: moment, appearance: appearance)) }
+        }
+        for day in days {
+            if let sunrise = day.sunrise, let sunset = day.sunset {
+                begin(day.start, .dark)
+                begin(sunrise, .light)
+                begin(sunset, .dark)
+            } else {
+                begin(day.start, day.polarDay ? .light : .dark)
             }
         }
-        return nil
-    }
-
-    private enum Phase {
-        case day
-        case night
-        case polarDay
-        case polarNight
-    }
-
-    private static func phase(at date: Date, timeZone: TimeZone, coordinate: ZoneCoordinate) -> Phase {
-        let calendar = ChinaClock.calendar(timeZone)
-        guard let start = calendar.dateInterval(of: .day, start: date) else { return .night }
-        let times = sunTimes(on: start, timeZone: timeZone, coordinate: coordinate)
-        switch (times.sunrise, times.sunset) {
-        case let (sunrise?, sunset?):
-            return (date >= sunrise && date < sunset) ? .day : .night
-        case (nil, nil):
-            return times.polarDay ? .polarDay : .polarNight
-        default:
-            return .night
-        }
+        return changes
     }
 
     private struct SunTimes {
+        /// 12 hours before solar noon.
+        var start: Date
         var sunrise: Date?
         var sunset: Date?
         var polarDay: Bool
     }
 
-    private static func sunTimes(on day: Date, timeZone: TimeZone, coordinate: ZoneCoordinate) -> SunTimes {
-        let calendar = ChinaClock.calendar(timeZone)
+    /// Sunrise and sunset around solar noon of the UTC date that contains `day`.
+    private static func sunTimes(on day: Date, coordinate: ZoneCoordinate) -> SunTimes? {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
         let parts = calendar.dateComponents([.year, .month, .day], from: day)
         guard let year = parts.year, let month = parts.month, let dayNumber = parts.day,
               let ordinal = calendar.ordinality(of: .day, in: .year, for: day) else {
-            return SunTimes(sunrise: nil, sunset: nil, polarDay: false)
+            return nil
         }
         let gamma = 2 * Double.pi / 365 * Double(ordinal - 1)
         let equationOfTime = 229.18 * (
@@ -169,19 +236,23 @@ enum SolarDay {
             + 0.000907 * sin(2 * gamma)
             - 0.002697 * cos(3 * gamma)
             + 0.00148 * sin(3 * gamma)
+        guard let start = utcMinutes(-4 * coordinate.longitude - equationOfTime, year: year, month: month, day: dayNumber) else {
+            return nil
+        }
         let latitude = coordinate.latitude * .pi / 180
         let zenith = 90.833 * .pi / 180
         let cosineHourAngle = cos(zenith) / (cos(latitude) * cos(declination)) - tan(latitude) * tan(declination)
         if cosineHourAngle > 1 {
-            return SunTimes(sunrise: nil, sunset: nil, polarDay: false)
+            return SunTimes(start: start, sunrise: nil, sunset: nil, polarDay: false)
         }
         if cosineHourAngle < -1 {
-            return SunTimes(sunrise: nil, sunset: nil, polarDay: true)
+            return SunTimes(start: start, sunrise: nil, sunset: nil, polarDay: true)
         }
         let hourAngle = acos(cosineHourAngle) * 180 / .pi
         let sunriseUTC = 720 - 4 * (coordinate.longitude + hourAngle) - equationOfTime
         let sunsetUTC = 720 - 4 * (coordinate.longitude - hourAngle) - equationOfTime
         return SunTimes(
+            start: start,
             sunrise: utcMinutes(sunriseUTC, year: year, month: month, day: dayNumber),
             sunset: utcMinutes(sunsetUTC, year: year, month: month, day: dayNumber),
             polarDay: false
@@ -200,11 +271,5 @@ enum SolarDay {
     private static func clockTime(_ date: Date, timeZone: TimeZone) -> String {
         let parts = ChinaClock.calendar(timeZone).dateComponents([.hour, .minute], from: date)
         return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
-    }
-}
-
-private extension Calendar {
-    func dateInterval(of component: Component, start date: Date) -> Date? {
-        self.dateInterval(of: component, for: date)?.start
     }
 }
